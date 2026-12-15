@@ -1,113 +1,128 @@
-// tiktok-gift-bridge
-// ฟังของขวัญจากไลฟ์ TikTok แล้วเก็บเป็นคิว ให้ Minecraft (ฝั่ง behavior pack) มาดึงไปทีละชิ้นผ่าน HTTP
+// tiktok-gift-bridge (v2)
+// ฟังของขวัญ + ไลก์จากไลฟ์ TikTok แล้วเก็บเป็นคิว ให้ Minecraft (ฝั่ง behavior pack) มาดึงไปทีละชิ้นผ่าน HTTP
 //
-// วิธีตั้งค่า:
-//   1. ตั้งค่า environment variable TIKTOK_USERNAME เป็นชื่อบัญชี TikTok ที่ไลฟ์ (ไม่ต้องมี @)
-//   2. ตั้งค่า SECRET_KEY เป็นรหัสลับที่ตั้งเอง (ใช้ค่าเดียวกันใน Minecraft script ด้วย กันคนอื่นมายิง endpoint เล่น)
-//   3. deploy ขึ้นโฮสต์ฟรี (Render.com / Railway.app) แบบ Web Service แล้วรันคำสั่ง `npm start`
+// ตัวแปร environment:
+//   TIKTOK_USERNAME  ชื่อบัญชี TikTok ที่ไลฟ์ (ไม่ต้องมี @)
+//   SECRET_KEY       รหัสลับ (ต้องตรงกับในสคริปต์ Minecraft)
+//   SIGN_API_KEY     API key จาก https://www.eulerstream.com (ฟรี) กัน 403 / โดนจำกัดโควตา
+//   LIKE_MILESTONE   ทุกกี่ไลก์สะสมให้มีระเบิด (ค่าเริ่มต้น 50, 0 = ปิด)
+//   LIKE_THRESHOLD   ทุกกี่ไลก์ให้มีมุกเบาๆ (ค่าเริ่มต้น 0 = ปิด)
 //
 // endpoint:
-//   GET /next-gift?key=SECRET_KEY   -> ดึงของขวัญชิ้นถัดไปในคิว (ถ้าไม่มีจะได้ {gift: null})
-//   GET /health                     -> เช็คว่าเซิร์ฟเวอร์ยังทำงานอยู่ไหม
+//   GET /next-gift?key=SECRET_KEY   -> ดึงเหตุการณ์ถัดไป (ของขวัญก่อนไลก์) ถ้าไม่มีจะได้ {gift: null}
+//   GET /health                     -> เช็คสถานะ
 
 const express = require("express");
-const { WebcastPushConnection } = require("tiktok-live-connector");
 
 const TIKTOK_USERNAME = process.env.TIKTOK_USERNAME || "sinon2255";
 const SECRET_KEY = process.env.SECRET_KEY || "chogoon";
+const SIGN_API_KEY = process.env.SIGN_API_KEY || "";
 const PORT = process.env.PORT || 3000;
 
 const app = express();
 
 // ---- ไลก์ ----
-// ทุกๆ LIKE_MILESTONE ไลก์สะสม (ค่าเริ่มต้น 50) = ระเบิดตกใส่หัว (ตั้ง 0 = ปิด)
-// ทุกๆ LIKE_THRESHOLD ไลก์ = มุกเบาๆ สุ่ม (ค่าเริ่มต้น 0 = ปิด)
 const LIKE_THRESHOLD = Number(process.env.LIKE_THRESHOLD ?? 0);
 const LIKE_MILESTONE = Number(process.env.LIKE_MILESTONE ?? 50);
-const likeQueue = []; // เก็บแค่ 5 อันล่าสุด กันไลก์ท่วมจนของขวัญโดนแย่งคิว
+const likeQueue = [];
 const MAX_LIKE_QUEUE = 5;
 let pendingLikes = 0;
 let totalLikes = 0;
 let lastLiker = "unknown";
 
-// คิวของขวัญที่รอ Minecraft มาดึงไปเล่น (เก็บแค่ล่าสุดไม่เกิน 50 ชิ้น กันคิวบวมตอนเซิฟ Minecraft ล่ม/หลุด)
+// ---- ของขวัญ ----
 const giftQueue = [];
 const MAX_QUEUE = 50;
+let connected = false;
 
-function pushGift(data) {
-  giftQueue.push({
-    type: "gift",
-    sender: data.uniqueId || data.nickname || "unknown",
-    giftName: data.giftName,
-    giftId: data.giftId,
-    repeatCount: data.repeatCount || 1,
-    diamondCount: data.diamondCount || 0,
-    timestamp: Date.now(),
-  });
+function pushGift(g) {
+  giftQueue.push({ type: "gift", ...g, timestamp: Date.now() });
   if (giftQueue.length > MAX_QUEUE) giftQueue.shift();
-  console.log(
-    `[gift] ${data.uniqueId} ส่ง ${data.giftName} x${data.repeatCount} (${data.diamondCount} เพชร)`
-  );
+  console.log(`[gift] ${g.sender} ส่ง ${g.giftName} x${g.repeatCount} (${g.diamondCount} เพชร)`);
 }
 
-function connectToTikTok() {
-  const connection = new WebcastPushConnection(TIKTOK_USERNAME);
+function handleGift(data) {
+  const type = data.giftDetails?.giftType ?? data.giftType;
+  // ของขวัญคอมโบ (giftType 1) รอ repeatEnd ก่อนค่อยนับ
+  if (type === 1 && !data.repeatEnd) return;
+  pushGift({
+    sender: data.user?.uniqueId || data.user?.nickname || "unknown",
+    giftName: data.giftDetails?.giftName ?? data.giftName ?? String(data.giftId),
+    giftId: data.giftId,
+    repeatCount: data.repeatCount || 1,
+    diamondCount: data.giftDetails?.diamondCount ?? data.diamondCount ?? 0,
+  });
+}
+
+function handleLike(data) {
+  const c = data.likeCount || 1;
+  lastLiker = data.user?.uniqueId || data.user?.nickname || lastLiker;
+  pendingLikes += c;
+  const before = totalLikes;
+  totalLikes += c;
+  const milestone =
+    LIKE_MILESTONE > 0 && Math.floor(totalLikes / LIKE_MILESTONE) > Math.floor(before / LIKE_MILESTONE);
+  if ((LIKE_THRESHOLD > 0 && pendingLikes >= LIKE_THRESHOLD) || milestone) {
+    likeQueue.push({
+      type: "like",
+      sender: lastLiker,
+      likeCount: pendingLikes,
+      totalLikes,
+      milestone,
+      timestamp: Date.now(),
+    });
+    if (likeQueue.length > MAX_LIKE_QUEUE) likeQueue.shift();
+    console.log(`[like] ${lastLiker} +${pendingLikes} (รวม ${totalLikes})${milestone ? " ★ milestone" : ""}`);
+    pendingLikes = 0;
+  }
+}
+
+async function connectToTikTok() {
+  let lib;
+  try {
+    lib = await import("tiktok-live-connector");
+  } catch (e) {
+    console.error("โหลดไลบรารี tiktok-live-connector ไม่ได้:", e?.message || e);
+    return;
+  }
+  const { TikTokLiveConnection } = lib;
+  const connection = new TikTokLiveConnection(TIKTOK_USERNAME, SIGN_API_KEY ? { signApiKey: SIGN_API_KEY } : {});
+
+  let retryScheduled = false;
+  const retry = (ms) => {
+    if (retryScheduled) return;
+    retryScheduled = true;
+    setTimeout(connectToTikTok, ms);
+  };
+
+  connection.on("gift", handleGift);
+  connection.on("like", handleLike);
+  connection.on("streamEnd", () => console.log("ไลฟ์จบแล้ว รอไลฟ์รอบหน้า..."));
+  connection.on("disconnected", () => {
+    connected = false;
+    console.warn("หลุดจากไลฟ์ กำลังเชื่อมต่อใหม่...");
+    retry(10000);
+  });
+  connection.on("error", (err) => {
+    console.error("TikTok error:", String(err?.info || err?.exception?.message || err).slice(0, 300));
+  });
 
   connection
     .connect()
     .then((state) => {
+      connected = true;
       console.log(`เชื่อมต่อไลฟ์ของ @${TIKTOK_USERNAME} สำเร็จ (roomId=${state.roomId})`);
     })
     .catch((err) => {
-      console.error("เชื่อมต่อ TikTok ไม่สำเร็จ, จะลองใหม่ใน 15 วินาที:", err?.message || err);
-      setTimeout(connectToTikTok, 15000);
+      connected = false;
+      console.error("เชื่อมต่อ TikTok ไม่สำเร็จ, จะลองใหม่ใน 30 วินาที:", String(err?.message || err).slice(0, 300));
+      if (!SIGN_API_KEY) console.error("คำใบ้: ถ้าโดน 403/429 ให้สมัคร API key ฟรีที่ eulerstream.com แล้วใส่ใน SIGN_API_KEY");
+      retry(30000);
     });
-
-  connection.on("gift", (data) => {
-    // ของขวัญบางแบบ (giftType 1) เป็นของขวัญต่อคอมโบ จะยิง event รัวๆ ระหว่างที่คนยังกดส่งต่อเนื่อง
-    // ให้รอ repeatEnd = true ก่อนค่อยนับเป็นของขวัญจริง กันแกล้งรัวเกินจากของขวัญชิ้นเดียว
-    if (data.giftType === 1) {
-      if (data.repeatEnd) pushGift(data);
-    } else {
-      pushGift(data);
-    }
-  });
-
-  connection.on("like", (data) => {
-    const c = data.likeCount || 1;
-    lastLiker = data.uniqueId || data.nickname || lastLiker;
-    pendingLikes += c;
-    const before = totalLikes;
-    totalLikes += c;
-    const milestone =
-      LIKE_MILESTONE > 0 && Math.floor(totalLikes / LIKE_MILESTONE) > Math.floor(before / LIKE_MILESTONE);
-    if ((LIKE_THRESHOLD > 0 && pendingLikes >= LIKE_THRESHOLD) || milestone) {
-      likeQueue.push({
-        type: "like",
-        sender: lastLiker,
-        likeCount: pendingLikes,
-        totalLikes,
-        milestone,
-        timestamp: Date.now(),
-      });
-      if (likeQueue.length > MAX_LIKE_QUEUE) likeQueue.shift();
-      console.log(`[like] ${lastLiker} +${pendingLikes} (รวม ${totalLikes})${milestone ? " ★ milestone" : ""}`);
-      pendingLikes = 0;
-    }
-  });
-
-  connection.on("disconnected", () => {
-    console.warn("หลุดจากไลฟ์ กำลังเชื่อมต่อใหม่...");
-    setTimeout(connectToTikTok, 5000);
-  });
-
-  connection.on("streamEnd", () => {
-    console.log("ไลฟ์จบแล้ว รอไลฟ์รอบหน้า...");
-  });
 }
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true, queued: giftQueue.length, likesQueued: likeQueue.length, totalLikes });
+  res.json({ ok: true, connected, queued: giftQueue.length, likesQueued: likeQueue.length, totalLikes });
 });
 
 app.get("/next-gift", (req, res) => {
