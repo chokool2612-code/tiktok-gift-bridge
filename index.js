@@ -13,11 +13,22 @@
 const express = require("express");
 const { WebcastPushConnection } = require("tiktok-live-connector");
 
-const TIKTOK_USERNAME = process.env.TIKTOK_USERNAME || "ใส่ชื่อ_tiktok_ตรงนี้";
-const SECRET_KEY = process.env.SECRET_KEY || "เปลี่ยนรหัสลับตรงนี้ด้วย";
+const TIKTOK_USERNAME = process.env.TIKTOK_USERNAME || "sinon2255";
+const SECRET_KEY = process.env.SECRET_KEY || "chogoon";
 const PORT = process.env.PORT || 3000;
 
 const app = express();
+
+// ---- ไลก์ ----
+// ทุกๆ LIKE_MILESTONE ไลก์สะสม (ค่าเริ่มต้น 50) = ระเบิดตกใส่หัว (ตั้ง 0 = ปิด)
+// ทุกๆ LIKE_THRESHOLD ไลก์ = มุกเบาๆ สุ่ม (ค่าเริ่มต้น 0 = ปิด)
+const LIKE_THRESHOLD = Number(process.env.LIKE_THRESHOLD ?? 0);
+const LIKE_MILESTONE = Number(process.env.LIKE_MILESTONE ?? 50);
+const likeQueue = []; // เก็บแค่ 5 อันล่าสุด กันไลก์ท่วมจนของขวัญโดนแย่งคิว
+const MAX_LIKE_QUEUE = 5;
+let pendingLikes = 0;
+let totalLikes = 0;
+let lastLiker = "unknown";
 
 // คิวของขวัญที่รอ Minecraft มาดึงไปเล่น (เก็บแค่ล่าสุดไม่เกิน 50 ชิ้น กันคิวบวมตอนเซิฟ Minecraft ล่ม/หลุด)
 const giftQueue = [];
@@ -25,6 +36,7 @@ const MAX_QUEUE = 50;
 
 function pushGift(data) {
   giftQueue.push({
+    type: "gift",
     sender: data.uniqueId || data.nickname || "unknown",
     giftName: data.giftName,
     giftId: data.giftId,
@@ -61,6 +73,29 @@ function connectToTikTok() {
     }
   });
 
+  connection.on("like", (data) => {
+    const c = data.likeCount || 1;
+    lastLiker = data.uniqueId || data.nickname || lastLiker;
+    pendingLikes += c;
+    const before = totalLikes;
+    totalLikes += c;
+    const milestone =
+      LIKE_MILESTONE > 0 && Math.floor(totalLikes / LIKE_MILESTONE) > Math.floor(before / LIKE_MILESTONE);
+    if ((LIKE_THRESHOLD > 0 && pendingLikes >= LIKE_THRESHOLD) || milestone) {
+      likeQueue.push({
+        type: "like",
+        sender: lastLiker,
+        likeCount: pendingLikes,
+        totalLikes,
+        milestone,
+        timestamp: Date.now(),
+      });
+      if (likeQueue.length > MAX_LIKE_QUEUE) likeQueue.shift();
+      console.log(`[like] ${lastLiker} +${pendingLikes} (รวม ${totalLikes})${milestone ? " ★ milestone" : ""}`);
+      pendingLikes = 0;
+    }
+  });
+
   connection.on("disconnected", () => {
     console.warn("หลุดจากไลฟ์ กำลังเชื่อมต่อใหม่...");
     setTimeout(connectToTikTok, 5000);
@@ -72,14 +107,15 @@ function connectToTikTok() {
 }
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true, queued: giftQueue.length });
+  res.json({ ok: true, queued: giftQueue.length, likesQueued: likeQueue.length, totalLikes });
 });
 
 app.get("/next-gift", (req, res) => {
   if (req.query.key !== SECRET_KEY) {
     return res.status(403).json({ error: "รหัสลับไม่ถูกต้อง" });
   }
-  const gift = giftQueue.shift() || null;
+  // ของขวัญมาก่อนไลก์เสมอ
+  const gift = giftQueue.shift() || likeQueue.shift() || null;
   res.json({ gift });
 });
 
